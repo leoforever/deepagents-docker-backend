@@ -1,0 +1,135 @@
+"""Live tests against a real docker daemon (skipped when unavailable).
+
+Run: python -m pytest tests/ -v
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import tarfile
+
+import pytest
+
+docker = pytest.importorskip("docker")
+
+try:
+    _client = docker.from_env()
+    _client.ping()
+    _DAEMON = True
+except Exception:
+    _DAEMON = False
+
+pytestmark = pytest.mark.skipif(not _DAEMON, reason="no docker daemon")
+
+
+def _pick_image() -> str:
+    """Prefer explicit env override, else first locally-present suitable image."""
+    env = os.environ.get("DDS_TEST_IMAGE")
+    if env:
+        return env
+    for cand in ("loongnix-build:23.2", "alpine:latest", "python:3.11-slim", "busybox:latest"):
+        try:
+            _client.images.get(cand)
+            return cand
+        except Exception:
+            continue
+    return "alpine:latest"  # last resort; pull failure -> skip in fixture
+
+
+IMAGE = _pick_image()
+
+
+@pytest.fixture(scope="module")
+def sandbox():
+    from deepagents_docker import DockerSandbox, RuntimeConfig
+    try:
+        sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE,
+                                                       network="none"))
+    except Exception as exc:
+        pytest.skip(f"cannot start sandbox: {exc}")
+    yield sb
+    sb.close()
+
+
+def test_protocol_compliance(sandbox):
+    from deepagents.backends.protocol import SandboxBackendProtocol
+    assert isinstance(sandbox, SandboxBackendProtocol)
+
+
+def test_execute_roundtrip(sandbox):
+    resp = sandbox.execute("echo hello-docker")
+    assert resp.exit_code == 0
+    assert "hello-docker" in resp.output
+
+
+def test_execute_stderr_merged(sandbox):
+    resp = sandbox.execute("echo to-stderr 1>&2")
+    assert "to-stderr" in resp.output
+
+
+def test_exit_code_propagates(sandbox):
+    resp = sandbox.execute("exit 42")
+    assert resp.exit_code == 42
+
+
+def test_timeout_semantics(sandbox):
+    resp = sandbox.execute("sleep 30", timeout=2)
+    assert resp.exit_code in (124, 137, -1)
+    assert "timeout" in resp.output or resp.exit_code == 124
+
+
+def test_zero_timeout_means_unbounded(sandbox):
+    resp = sandbox.execute("echo fast", timeout=0)
+    assert resp.exit_code == 0
+
+
+def test_truncation_flag(sandbox):
+    from deepagents_docker import DockerSandbox, RuntimeConfig
+    sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE, network="none",
+                                                   max_output_bytes=1024))
+    try:
+        resp = sb.execute("head -c 5000 /dev/zero | tr '\\0' 'x'")
+        assert resp.truncated is True
+    finally:
+        sb.close()
+
+
+def test_read_write_via_protocol(sandbox):
+    up = sandbox.upload_files([("/tmp/hello.txt", b"content-42")])
+    assert up[0].error is None
+    rd = sandbox.read("/tmp/hello.txt")
+    assert "content-42" in (rd.file_data or {}).get("content", "")
+    ed = sandbox.edit("/tmp/hello.txt", "content-42", "content-43")
+    assert ed.error is None or getattr(ed, "error", None) is None
+    rd2 = sandbox.read("/tmp/hello.txt")
+    assert "content-43" in (rd2.file_data or {}).get("content", "")
+
+
+def test_download_files(sandbox):
+    dl = sandbox.download_files(["/tmp/hello.txt", "/tmp/definitely-missing"])
+    assert dl[0].content == b"content-43"
+    assert dl[1].error == "file_not_found"
+
+
+def test_ls_and_grep(sandbox):
+    ls = sandbox.ls("/tmp")
+    names = [e.get("path") or e.get("name") for e in ls.entries or []]
+    assert any("hello.txt" in (n or "") for n in names)
+    gr = sandbox.grep("content-43", path="/tmp")
+    assert gr.error is None
+
+
+def test_id_and_info(sandbox):
+    assert sandbox.id and sandbox.id != "unstarted"
+    assert sandbox.info["image"] == IMAGE
+
+
+def test_close_is_idempotent():
+    from deepagents_docker import DockerSandbox, RuntimeConfig
+    sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE))
+    cid = sb.id
+    sb.close()
+    sb.close()  # no raise
+    with pytest.raises(Exception):
+        _client.containers.get(cid)
