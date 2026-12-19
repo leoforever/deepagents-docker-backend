@@ -4,13 +4,21 @@ All hard-won production semantics live here:
 
 * exec-stream channel (docker-py ``exec_start(socket=True)``) — no in-container
   HTTP helper, no extra daemon, no port exposure.
-* Dual-layer timeout: the command body is wrapped with in-container
-  ``timeout -k GRACE N`` so processes actually die *inside* the container even
-  when the caller gives up on the socket; the outer socket read deadline is the
-  second belt. (Lesson: a socket timeout alone only ends the *wait* — the
-  container process keeps running and holds the exec stream open.)
-* Process-group kill on teardown (SIGTERM sweep of active execs before remove).
-* OOM detection via container/exec inspect (exit code 137 alone is ambiguous).
+* Capability probe at start: bash / GNU ``timeout -k`` presence is detected
+  inside the image once, and the exec wrapper degrades gracefully
+  (bash→/bin/sh, timeout-k→timeout→none) so alpine/busybox/distroless-ish
+  images work too.
+* Dual-layer timeout: when GNU ``timeout -k`` is available, the command body is
+  wrapped so processes actually die *inside* the container even when the caller
+  gives up on the socket; the socket wall-clock deadline is always the second
+  belt. (Lesson: a socket timeout alone only ends the *wait* — the container
+  process keeps running and holds the exec stream open.)
+* Timeout/OOM disambiguation by drain completion, not exit code guessing:
+  socket-deadline exit => timed_out; natural EOF + 124 => timed_out;
+  natural EOF + 137 => OOM-kill (heuristic; container exec OOM is not reliably
+  reported via inspect on all engines).
+* Exec ledger + shell-builtin kill sweep on teardown (works on busybox where
+  /bin/kill does not exist as an external program).
 * Remote docker hosts (``tcp://``/``ssh://`` DOCKER_HOST) with client caching.
 * Image self-heal: pull on missing image with typed error.
 """
@@ -20,8 +28,11 @@ from __future__ import annotations
 import io
 import os
 import shlex
+import struct
 import tarfile
 import threading
+import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
@@ -39,7 +50,7 @@ class ImageNotFoundError(DockerRuntimeError):
 
 
 class ContainerStartError(DockerRuntimeError):
-    """Raised when a container could not be created/started."""
+    """Raised when a container could not be created/declared/started."""
 
 
 @dataclass
@@ -79,7 +90,7 @@ class RuntimeConfig:
     default_timeout: int = _DEFAULT_EXEC_TIMEOUT
     kill_grace: int = _KILL_GRACE_SECONDS
     max_output_bytes: int = 1 << 20       # 1 MiB inline cap -> truncated=True
-    auto_remove: bool = True
+    auto_remove: bool = True              # remove container on close()
 
 
 class DockerRuntime:
@@ -91,10 +102,11 @@ class DockerRuntime:
         self._client: Any | None = None
         self._container: Any | None = None
         self._exec_lock = threading.Lock()
-        self._active_execs: set[str] = set()  # docker exec ids currently streaming
+        self._active_execs: set[str] = set()
         self._closed = False
+        self._probe: dict[str, bool] | None = None
 
-    # -- client / image -----------------------------------------------------
+    # -- client / image -------------------------------------------------------
 
     @property
     def client(self) -> Any:
@@ -103,7 +115,7 @@ class DockerRuntime:
                 import docker  # noqa: PLC0415
             except ImportError as exc:  # pragma: no cover
                 raise DockerRuntimeError(
-                    "docker SDK not installed; pip install deepagents-docker-backend[docker]"
+                    "docker SDK not installed; pip install docker>=7"
                 ) from exc
             if self.docker_host:
                 self._client = docker.DockerClient(base_url=self.docker_host)
@@ -124,48 +136,46 @@ class DockerRuntime:
                     f"image {image!r} not found locally and pull failed: {pull_exc}"
                 ) from pull_exc
 
-    # -- container lifecycle --------------------------------------------------
+    # -- container lifecycle ----------------------------------------------------
 
     def start(self) -> str:
-        """Create+start the sandbox container. Returns container id."""
+        """Create+start the sandbox container, probe capabilities. Returns id."""
         if self._container is not None:
             return self._container.id
         cfg = self.config
         self._ensure_image(cfg.image)
-        host_config: dict[str, Any] = {
-            "binds": [f"{src}:{dst.get('bind', src)}:{dst.get('mode', 'rw')}"
-                      for src, dst in cfg.volumes.items()
-                      if isinstance(dst, dict)] or None,
+        binds = [
+            f"{src}:{dst.get('bind', src)}:{dst.get('mode', 'rw')}"
+            for src, dst in cfg.volumes.items() if isinstance(dst, dict)
+        ]
+        create_kwargs: dict[str, Any] = {
+            "image": cfg.image,
+            "command": "sleep infinity",
+            "name": _default_name(cfg.name_prefix),
+            "working_dir": cfg.workdir,
+            "environment": cfg.environment or None,
+            "user": cfg.user,
+            "labels": {"deepagents-docker-backend": "1"},
+            "auto_remove": False,  # we manage removal (and need inspect first)
+            "network_mode": cfg.network,
+            "binds": binds or None,
+            "privileged": cfg.privileged or None,
             "cap_drop": list(cfg.cap_drop) if not cfg.privileged else None,
-            "privileged": cfg.privileged,
             "security_opt": list(cfg.security_opt) if not cfg.privileged else None,
             "read_only": cfg.read_only_rootfs or None,
             "tmpfs": {"/tmp": ""} if cfg.read_only_rootfs else None,
             "pids_limit": cfg.pids_limit,
-            "network_mode": cfg.network,
+            "mem_limit": cfg.mem_limit,
+            "nano_cpus": cfg.nano_cpus,
+            "shm_size": cfg.shm_size,
         }
-        if cfg.mem_limit:
-            host_config["mem_limit"] = cfg.mem_limit
-        if cfg.nano_cpus:
-            host_config["nano_cpus"] = cfg.nano_cpus
-        if cfg.shm_size:
-            host_config["shm_size"] = cfg.shm_size
-        host_config = {k: v for k, v in host_config.items() if v is not None}
+        create_kwargs = {k: v for k, v in create_kwargs.items() if v is not None}
         try:
-            # docker-py Containers.create spreads host-level kwargs into
-            # HostConfig itself; there is no `host_config=` parameter.
-            self._container = self.client.containers.create(
-                image=cfg.image,
-                command="sleep infinity",
-                name=_default_name(cfg.name_prefix),
-                working_dir=cfg.workdir,
-                environment=cfg.environment or None,
-                user=cfg.user,
-                labels={"deepagents-docker-backend": "1"},
-                auto_remove=False,  # we manage removal (need inspect for OOM first)
-                **host_config,
-            )
+            self._container = self.client.containers.create(**create_kwargs)
             self._container.start()
+            # ensure workdir exists even on images whose default WORKDIR is odd
+            self._run_raw(f"mkdir -p {shlex.quote(cfg.workdir)}")
+            self._probe = self._probe_capabilities()
         except DockerRuntimeError:
             raise
         except Exception as exc:
@@ -176,17 +186,49 @@ class DockerRuntime:
     def container_id(self) -> str | None:
         return self._container.id if self._container else None
 
-    # -- exec channel ---------------------------------------------------------
+    @property
+    def capabilities(self) -> dict[str, bool]:
+        """bash / GNU timeout -k availability detected inside the image."""
+        return dict(self._probe or {})
+
+    def _probe_capabilities(self) -> dict[str, bool]:
+        script = (
+            'if command -v bash >/dev/null 2>&1; then echo B=1; else echo B=0; fi; '
+            'if timeout -k 1 2 true >/dev/null 2>&1; then echo K=1; '
+            'elif timeout 2 true >/dev/null 2>&1; then echo K=0 T=1; '
+            'else echo K=0 T=0; fi'
+        )
+        res = self._run_raw(script, timeout=15)
+        out = res.output or ""
+        bash = "B=1" in out
+        gnu_k = "K=1" in out
+        any_timeout = gnu_k or "T=1" in out
+        return {"bash": bash, "timeout_k": gnu_k, "timeout": any_timeout}
+
+    # -- exec channel -----------------------------------------------------------
+
+    def _compose(self, body: str, effective: int) -> str:
+        """Build the in-container command honoring the capability probe."""
+        probe = self._probe or {"bash": True, "timeout_k": True, "timeout": True}
+        shell = "bash" if probe.get("bash") else "/bin/sh"
+        quoted = shlex.quote(body)
+        if effective > 0 and probe.get("timeout_k"):
+            # TERM at N, KILL at N+grace, inside the container
+            return f"timeout -k {self.config.kill_grace} {effective} {shell} -c {quoted}"
+        if effective > 0 and probe.get("timeout"):
+            return f"timeout {effective} {shell} -c {quoted}"
+        return f"{shell} -c {quoted}"
 
     def run(self, command: str, *, timeout: int | None = None,
             cwd: str | None = None) -> ExecResult:
         """Execute ``command`` inside the container via the exec stream.
 
-        Semantics:
-        * ``timeout`` None  -> config.default_timeout
-        * ``timeout`` 0/negative -> no in-container wrapper, no socket deadline
-        * on timeout the in-container ``timeout -k`` kills the tree and the
-          socket read also has a hard deadline (belt and braces)
+        Timeout semantics:
+        * ``timeout`` None -> config.default_timeout; 0/negative -> unbounded
+        * with GNU timeout available: process gets TERM at N, KILL at N+grace
+          *inside the container*
+        * always: socket wall-clock deadline at N+grace+30 as second belt;
+          hitting it marks ``timed_out`` regardless of exit code
         """
         if self._container is None:
             raise DockerRuntimeError("runtime not started; call start() first")
@@ -194,135 +236,150 @@ class DockerRuntime:
             raise DockerRuntimeError("runtime is closed")
         cfg = self.config
         effective = cfg.default_timeout if timeout is None else timeout
-        wrap = effective > 0
-
-        body = command if not cwd else f"cd {shlex.quote(cwd)} 2>/dev/null || true; {command}"
-        full = (
-            f"timeout -k {cfg.kill_grace} {effective} bash -c {shlex.quote(body)}"
-            if wrap else f"bash -c {shlex.quote(body)}"
+        body = (
+            command if not cwd
+            else f"cd {shlex.quote(cwd)} 2>/dev/null || true; {command}"
         )
+        full = self._compose(body, effective)
+        socket_deadline = (effective + cfg.kill_grace + 30) if effective > 0 else None
 
-        socket_deadline = effective + cfg.kill_grace + 30 if wrap else None
-        exec_id = self.client.api.exec_create(
-            self._container.id, ["/bin/sh", "-c", full], workdir=cfg.workdir,
-        )["Id"]
-        with self._exec_lock:
-            self._active_execs.add(exec_id)
-        try:
-            stream = self.client.api.exec_start(exec_id, socket=True, tty=False,
-                                                demux=False)
-            raw = self._drain(stream, socket_deadline)
-        finally:
-            with self._exec_lock:
-                self._active_execs.discard(exec_id)
-
-        exit_code = self._inspect_exit_code(exec_id)
+        raw, deadline_hit, exit_code = self._stream(full, socket_deadline)
         text, truncated = _decode_bounded(raw, cfg.max_output_bytes)
 
-        # timeout(1) semantics: 124 on TERM-after-timeout, 137 when -k escalated
-        # to SIGKILL. 137 is also the OOM code, so disambiguate via inspect.
-        oom = exit_code == 137 and self._inspect_oom(exec_id)
-        timed_out = exit_code == 124 or (exit_code == 137 and not oom and wrap)
+        timed_out = deadline_hit or exit_code == 124
+        oom = (exit_code == 137 and not deadline_hit and not timed_out)
         return ExecResult(exit_code=exit_code, output=text,
                           timed_out=timed_out, oom_killed=oom, truncated=truncated)
 
-    def _drain(self, stream: Any, deadline: float | None) -> bytes:
+    def _run_raw(self, script: str, *, timeout: int | None = 30) -> ExecResult:
+        """Exec without wrapper (used for probe/kill); no ledger kill semantics."""
+        full = f"/bin/sh -c {shlex.quote(script)}"
+        deadline = (timeout + 10) if timeout and timeout > 0 else None
+        raw, deadline_hit, exit_code = self._stream(full, deadline)
+        text, truncated = _decode_bounded(raw, self.config.max_output_bytes)
+        return ExecResult(exit_code=exit_code, output=text,
+                          timed_out=deadline_hit, truncated=truncated)
+
+    def _stream(self, full_cmd: str, socket_deadline: float | None
+                ) -> tuple[bytes, bool, int | None]:
+        """Create+start an exec, drain its framed stream. Returns
+        (raw_bytes, deadline_hit, exit_code)."""
+        exec_id = self.client.api.exec_create(
+            self._container.id, ["/bin/sh", "-c", full_cmd],
+            workdir=self.config.workdir,
+        )["Id"]
+        with self._exec_lock:
+            self._active_execs.add(exec_id)
+        deadline_hit = False
+        try:
+            stream = self.client.api.exec_start(exec_id, socket=True, tty=False,
+                                                demux=False)
+            raw, deadline_hit = self._drain(stream, socket_deadline)
+        finally:
+            with self._exec_lock:
+                self._active_execs.discard(exec_id)
+        exit_code = self._inspect_exit_code(exec_id)
+        return raw, deadline_hit, exit_code
+
+    def _drain(self, stream: Any, deadline: float | None) -> tuple[bytes, bool]:
         """Read the exec socket to EOF with a wall-clock deadline.
 
         Docker's non-TTY exec attach stream uses the multiplexed frame protocol
-        (8-byte header: [stream_type][0 0 0][big-endian payload length]).
-        Frames are parsed here so no header bytes leak into the output;
-        stdout and stderr are returned concatenated (the protocol surface
-        merges them anyway).
+        (8-byte header: [stream_type][0 0 0][big-endian payload length]); frames
+        are parsed so no header bytes leak into agent-visible output. Returns
+        (payload_bytes, deadline_hit).
         """
-        import struct  # noqa: PLC0415
-        import time  # noqa: PLC0415
-
         sock = getattr(stream, "_sock", stream)
         max_read = self.config.max_output_bytes + (64 << 10)
+        out: list[bytes] = []
+        total = 0
+        deadline_hit = False
+        until = (time.monotonic() + deadline) if deadline is not None else None
 
-        def _recv_exactly(n: int, until: float | None) -> bytes:
+        def _recv_exactly(n: int) -> bytes:
             buf = bytearray()
             while len(buf) < n:
                 if until is not None:
                     remain = until - time.monotonic()
                     if remain <= 0:
-                        self.kill_active_execs()
-                        raise TimeoutError("socket deadline")
-                    try:
-                        sock.settimeout(min(remain, 30.0))
-                    except (AttributeError, OSError):
-                        pass
+                        raise TimeoutError
+                    sock_timeout = min(remain, 30.0)
+                else:
+                    sock_timeout = 30.0
+                try:
+                    sock.settimeout(sock_timeout)
+                except (AttributeError, OSError):
+                    pass
                 try:
                     chunk = sock.recv(n - len(buf))
                 except OSError:
-                    raise TimeoutError("socket closed" if not buf else "read error") from None
+                    if buf:  # mid-frame: socket died
+                        raise TimeoutError from None
+                    raise EOFError from None
                 if not chunk:
-                    if not buf:
-                        raise EOFError
-                    raise TimeoutError("partial frame")
+                    if buf:
+                        raise TimeoutError from None
+                    raise EOFError
                 buf.extend(chunk)
             return bytes(buf)
 
-        out: list[bytes] = []
-        total = 0
-        until = (time.monotonic() + deadline) if deadline is not None else None
         try:
             while True:
                 try:
-                    header = _recv_exactly(8, until)
+                    header = _recv_exactly(8)
                 except EOFError:
                     break
                 stream_type = header[0]
                 (length,) = struct.unpack(">I", header[4:8])
                 if stream_type not in (0, 1, 2) or length > (1 << 26):
-                    # unframed fallback (some engines/proxies pass raw streams):
-                    # reinterpret header bytes as payload and read to EOF.
+                    # Unframed fallback (some engines/proxies pass raw streams):
+                    # the header bytes ARE payload; read the rest to EOF.
                     out.append(header)
                     total += len(header)
-                    try:
-                        while True:
-                            try:
-                                chunk = sock.recv(65536)
-                            except OSError:
-                                break
-                            if not chunk:
-                                break
-                            out.append(chunk)
-                            total += len(chunk)
-                            if total > max_read:
-                                break
-                    finally:
-                        pass
+                    while total <= max_read:
+                        if until is not None and time.monotonic() >= until:
+                            deadline_hit = True
+                            break
+                        try:
+                            sock.settimeout(30.0)
+                            chunk = sock.recv(65536)
+                        except OSError:
+                            # includes socket timeout; the wall-clock check at
+                            # the loop head decides whether we are done waiting
+                            continue
+                        if not chunk:
+                            break
+                        out.append(chunk)
+                        total += len(chunk)
                     break
                 if length:
-                    payload = _recv_exactly(length, until)
-                    if stream_type in (1, 2) or stream_type == 0:
-                        out.append(payload)
+                    out.append(_recv_exactly(length))
                     total += length
-                if total > max_read:  # runaway output guard
+                if total > max_read:  # runaway-output guard
                     break
         except TimeoutError:
-            pass
+            deadline_hit = True
         finally:
+            if deadline_hit:
+                self.kill_active_execs(sig=9)
             try:
                 stream.close()
             except Exception:  # pragma: no cover
                 pass
-        return b"".join(out)
+        return b"".join(out), deadline_hit
 
     def kill_active_execs(self, sig: int = 15) -> int:
-        """Signal every currently-streaming exec (best-effort)."""
+        """Signal every currently-streaming exec (shell builtin kill; works on
+        busybox). Best-effort."""
         killed = 0
         with self._exec_lock:
             ids = list(self._active_execs)
         for eid in ids:
             try:
-                info = self.client.api.exec_inspect(eid)
-                pid = info.get("Pid")
+                pid = self.client.api.exec_inspect(eid).get("Pid")
                 if pid:
-                    self._container.exec_run(
-                        ["kill", f"-{sig}", str(pid)], stdout=False, stderr=False)
+                    self._run_raw(f"kill -{sig} {int(pid)} 2>/dev/null || true",
+                                  timeout=10)
                     killed += 1
             except Exception:  # pragma: no cover
                 continue
@@ -334,26 +391,16 @@ class DockerRuntime:
         except Exception:  # pragma: no cover
             return None
 
-    def _inspect_oom(self, exec_id: str) -> bool:
-        try:
-            info = self.client.api.exec_inspect(exec_id)
-            if info.get("ExitCode") != 137:
-                return False
-            attrs = self.client.api.inspect_container(self._container.id)
-            state = attrs.get("State", {})
-            # OOMKilled flag lives on the container/exec state depending on engine
-            return bool(state.get("OOMKilled")) or "memory" in (
-                state.get("Error", "") or "").lower()
-        except Exception:  # pragma: no cover
-            return False
-
-    # -- file transport (tar pipes, no helper) ---------------------------------
+    # -- file transport (tar pipes, no helper) ----------------------------------
 
     def put_archive(self, dest_dir: str, files: dict[str, bytes]) -> None:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
             for name, content in files.items():
-                info = tarfile.TarInfo(name=os.path.basename(name.rstrip("/")))
+                base = os.path.basename(name.rstrip("/"))
+                if not base:
+                    raise DockerRuntimeError(f"invalid upload path {name!r}")
+                info = tarfile.TarInfo(name=base)
                 info.size = len(content)
                 info.mode = 0o644
                 tar.addfile(info, io.BytesIO(content))
@@ -376,24 +423,25 @@ class DockerRuntime:
                     return f.read() if f else b""
         raise DockerRuntimeError(f"no regular file inside archive {path!r}")
 
-    # -- teardown -------------------------------------------------------------
+    # -- teardown ---------------------------------------------------------------
 
-    def close(self, *, remove: bool = True, force: bool = True) -> None:
+    def close(self, *, remove: bool | None = None, force: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
         self.kill_active_execs(sig=9)
         if self._container is None:
             return
+        do_remove = self.config.auto_remove if remove is None else remove
         try:
-            if remove:
+            if do_remove:
                 self._container.remove(force=force, v=True)
             else:
                 self._container.stop(timeout=self.config.kill_grace)
         except Exception as exc:  # pragma: no cover
             warnings.warn(f"container teardown failed: {exc}", stacklevel=2)
 
-    # -- context manager --------------------------------------------------------
+    # -- context manager ----------------------------------------------------------
 
     def __enter__(self) -> DockerRuntime:
         self.start()
@@ -412,11 +460,10 @@ def _decode_bounded(raw: bytes, limit: int) -> tuple[str, bool]:
 def _looks_like_missing_image(exc: Exception) -> bool:
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
-    return "imagenotfound" in name or "not found" in msg and "image" in msg
+    return "imagenotfound" in name or ("not found" in msg and "image" in msg)
 
 
 def _default_name(prefix: str) -> str | None:
     if not prefix:
         return None
-    import uuid  # noqa: PLC0415
     return f"{prefix}-{uuid.uuid4().hex[:8]}"

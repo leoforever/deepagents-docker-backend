@@ -125,6 +125,23 @@ def test_id_and_info(sandbox):
     assert sandbox.info["image"] == IMAGE
 
 
+def test_capabilities_probe(sandbox):
+    caps = sandbox._runtime.capabilities
+    assert set(caps) == {"bash", "timeout_k", "timeout"}
+    assert all(isinstance(v, bool) for v in caps.values())
+
+
+def test_shell_meta_path_literal(sandbox):
+    """Paths with $() and quotes must land on disk verbatim, not expand."""
+    tricky = "/tmp/evil $(touch /tmp/PWNED) `id` .txt"
+    up = sandbox.upload_files([(tricky, b"safe")])
+    assert up[0].error is None
+    hit = sandbox.execute("ls /tmp/PWNED 2>/dev/null; echo rc=$?")
+    assert "rc=2" in hit.output  # PWNED marker must NOT exist
+    dl = sandbox.download_files([tricky])
+    assert dl[0].content == b"safe"
+
+
 def test_close_is_idempotent():
     from deepagents_docker_backend import DockerSandbox, RuntimeConfig
     sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE))

@@ -15,12 +15,16 @@ Absorbs the best of both worlds:
 
 from __future__ import annotations
 
-from typing import Self
+import shlex
+from typing import TYPE_CHECKING
 
 from deepagents.backends.protocol import ExecuteResponse
 from deepagents.backends.sandbox import BaseSandbox
 
 from .runtime import DockerRuntime, DockerRuntimeError, RuntimeConfig
+
+if TYPE_CHECKING:
+    from typing_extensions import Self  # noqa: F401  (3.10-safe)
 
 __all__ = ["DockerSandbox", "RuntimeConfig"]
 
@@ -48,7 +52,7 @@ class DockerSandbox(BaseSandbox):
     @classmethod
     def create(cls, *, config: RuntimeConfig | None = None,
                docker_host: str | None = None,
-               autostart: bool = True, **overrides) -> Self:
+               autostart: bool = True, **overrides):
         """Build a sandbox. Keyword shortcuts override ``RuntimeConfig`` fields."""
         cfg = config or RuntimeConfig()
         if overrides:
@@ -107,8 +111,9 @@ class DockerSandbox(BaseSandbox):
             by_dir.setdefault(posixpath.dirname(path), {})[path] = content
         for directory, group in by_dir.items():
             try:
-                # ensure dir exists, then drop files in
-                self._runtime.run(f"mkdir -p {directory!r}")
+                # ensure dir exists, then drop files in (shlex-quoted: repr()
+                # would let $/backticks inside paths expand inside the shell)
+                self._runtime.run(f"mkdir -p {shlex.quote(directory)}")
                 self._runtime.put_archive(directory, {
                     name: data for name, data in group.items()})
                 for name in group:
