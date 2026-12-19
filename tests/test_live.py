@@ -42,7 +42,7 @@ IMAGE = _pick_image()
 
 @pytest.fixture(scope="module")
 def sandbox():
-    from deepagents_docker import DockerSandbox, RuntimeConfig
+    from deepagents_docker_backend import DockerSandbox, RuntimeConfig
     try:
         sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE,
                                                        network="none"))
@@ -85,7 +85,7 @@ def test_zero_timeout_means_unbounded(sandbox):
 
 
 def test_truncation_flag(sandbox):
-    from deepagents_docker import DockerSandbox, RuntimeConfig
+    from deepagents_docker_backend import DockerSandbox, RuntimeConfig
     sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE, network="none",
                                                    max_output_bytes=1024))
     try:
@@ -126,7 +126,7 @@ def test_id_and_info(sandbox):
 
 
 def test_close_is_idempotent():
-    from deepagents_docker import DockerSandbox, RuntimeConfig
+    from deepagents_docker_backend import DockerSandbox, RuntimeConfig
     sb = DockerSandbox.create(config=RuntimeConfig(image=IMAGE))
     cid = sb.id
     sb.close()

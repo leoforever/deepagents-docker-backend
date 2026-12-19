@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "deepagents-docker"
+name = "deepagents-docker-backend-backend"
 version = "0.1.0"
 description = "Production-grade Docker execution backend for Deep Agents — exec-stream channel, dual-layer timeouts, OOM/truncation semantics, remote docker hosts, audit ledger."
 readme = "README.md"
@@ -27,8 +27,8 @@ dependencies = [
 dev = ["pytest>=8"]
 
 [project.urls]
-Homepage = "https://github.com/leoforever/deepagents-docker"
-Repository = "https://github.com/leoforever/deepagents-docker"
+Homepage = "https://github.com/leoforever/deepagents-docker-backend"
+Repository = "https://github.com/leoforever/deepagents-docker-backend"
 
 [tool.setuptools.packages.find]
 where = ["src"]

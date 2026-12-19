@@ -2,7 +2,7 @@
 
 import os
 
-from deepagents_docker import DockerSandbox, RuntimeConfig
+from deepagents_docker_backend import DockerSandbox, RuntimeConfig
 
 # 1. Sandbox posture tuned for compiling C projects in an isolated net.
 sandbox = DockerSandbox.create(

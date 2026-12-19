@@ -103,7 +103,7 @@ class DockerRuntime:
                 import docker  # noqa: PLC0415
             except ImportError as exc:  # pragma: no cover
                 raise DockerRuntimeError(
-                    "docker SDK not installed; pip install deepagents-docker[docker]"
+                    "docker SDK not installed; pip install deepagents-docker-backend[docker]"
                 ) from exc
             if self.docker_host:
                 self._client = docker.DockerClient(base_url=self.docker_host)
@@ -161,7 +161,7 @@ class DockerRuntime:
                 working_dir=cfg.workdir,
                 environment=cfg.environment or None,
                 user=cfg.user,
-                labels={"deepagents-docker": "1"},
+                labels={"deepagents-docker-backend": "1"},
                 auto_remove=False,  # we manage removal (need inspect for OOM first)
                 **host_config,
             )

@@ -1,10 +1,14 @@
-# deepagents-docker
+# deepagents-docker-backend
 
 Production-grade **Docker execution backend for [Deep Agents](https://github.com/langchain-ai/deepagents)** — plug a container in as the agent's `backend=` and every tool call (execute / read / write / edit / ls / glob / grep / upload / download) runs inside it.
 
+Class naming follows the native packages: `DockerSandbox` is the primary name
+(matching `LangSmithSandbox`, the executable-sandbox family); `DockerBackend`
+is an identical alias for the `*Backend` intuition.
+
 ```python
 from deepagents import create_deep_agent
-from deepagents_docker import DockerSandbox, RuntimeConfig
+from deepagents_docker_backend import DockerSandbox, RuntimeConfig
 
 with DockerSandbox.create(config=RuntimeConfig(image="python:3.11-slim")) as sb:
     agent = create_deep_agent(model=llm, backend=sb)
@@ -19,7 +23,7 @@ hostile-output workloads** (compiler toolchains, package builds, hours-long
 jobs) — battle-tested in a LoongArch compile platform that runs hundreds of
 agent-driven builds a month:
 
-| Problem | Naive approach | deepagents-docker |
+| Problem | Naive approach | deepagents-docker-backend |
 |---|---|---|
 | "Timed-out" command keeps burning CPU forever | socket read gives up, container process lives on | **dual-layer kill**: command body wrapped in in-container `timeout -k N` (the process truly dies) + socket wall-clock deadline as second belt |
 | Timeout vs OOM vs crash all blur into exit codes | `-1` or `137` everywhere | distinct semantics: `timed_out` (124/137+wrap), `oom_killed` (137 + exec inspect), `truncated` (output cap hit) |
@@ -34,7 +38,7 @@ agent-driven builds a month:
 
 Merges two schools:
 
-* **Protocol school** (`deepagents-docker-sandbox`): subclass the official
+* **Protocol school** (`deepagents-docker-backend-sandbox`): subclass the official
   `BaseSandbox`, inherit all file ops from `execute()`, clean
   `timeout=0 → unbounded` semantics, `exit 124` convention.
 * **Production school** (a compile platform's DockerBackend): the timeout,
@@ -55,7 +59,7 @@ Merges two schools:
 ## Install
 
 ```bash
-pip install deepagents-docker
+pip install deepagents-docker-backend
 ```
 
 Requires Python ≥3.10, a reachable Docker daemon (local or remote).

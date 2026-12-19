@@ -2,7 +2,7 @@
 
 Absorbs the best of both worlds:
 
-* from the official protocol school (deepagents-docker-sandbox): implement
+* from the official protocol school (deepagents-docker-backend-sandbox): implement
   ``execute()`` and inherit every file operation from ``BaseSandbox`` (ls/read/
   write/edit/glob/grep/upload/download) instead of hand-rolling them; clean
   ``timeout=0`` -> no-timeout semantics; exit 124 timeout convention.
@@ -167,3 +167,9 @@ class DockerSandbox(BaseSandbox):
     def close(self) -> None:
         """Stop and (unless keep_alive) remove the container. Idempotent."""
         self._runtime.close(remove=not self._keep_alive)
+
+
+# Naming alias: native packages use the *Backend suffix
+# (FilesystemBackend, StateBackend); the executable flavor of that role is
+# DockerSandbox. Import either name — identical class.
+DockerBackend = DockerSandbox
