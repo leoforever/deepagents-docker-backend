@@ -52,6 +52,17 @@ def sandbox():
     sb.close()
 
 
+@pytest.fixture(scope="module")
+def has_python3(sandbox):
+    """BaseSandbox's read/ls/grep/edit build in-container python3 scripts.
+
+    Images without python3 (bare alpine) legitimately cannot serve those
+    operations; tests that exercise them skip instead of fail.
+    """
+    res = sandbox.execute("command -v python3 >/dev/null 2>&1; echo rc=$?")
+    return "rc=0" in res.output
+
+
 def test_protocol_compliance(sandbox):
     from deepagents.backends.protocol import SandboxBackendProtocol
     assert isinstance(sandbox, SandboxBackendProtocol)
@@ -75,8 +86,9 @@ def test_exit_code_propagates(sandbox):
 
 def test_timeout_semantics(sandbox):
     resp = sandbox.execute("sleep 30", timeout=2)
-    assert resp.exit_code in (124, 137, -1)
-    assert "timeout" in resp.output or resp.exit_code == 124
+    # GNU timeout -> 124; busybox timeout propagates signal status -> 143/137
+    assert resp.exit_code in (124, 137, 143, -1)
+    assert "<timeout: command killed>" in resp.output
 
 
 def test_zero_timeout_means_unbounded(sandbox):
@@ -95,7 +107,9 @@ def test_truncation_flag(sandbox):
         sb.close()
 
 
-def test_read_write_via_protocol(sandbox):
+def test_read_write_via_protocol(sandbox, has_python3):
+    if not has_python3:
+        pytest.skip("BaseSandbox read/edit require in-container python3")
     up = sandbox.upload_files([("/tmp/hello.txt", b"content-42")])
     assert up[0].error is None
     rd = sandbox.read("/tmp/hello.txt")
@@ -106,13 +120,17 @@ def test_read_write_via_protocol(sandbox):
     assert "content-43" in (rd2.file_data or {}).get("content", "")
 
 
-def test_download_files(sandbox):
+def test_download_files(sandbox, has_python3):
+    if not has_python3:
+        pytest.skip("depends on edit() from test_read_write_via_protocol")
     dl = sandbox.download_files(["/tmp/hello.txt", "/tmp/definitely-missing"])
     assert dl[0].content == b"content-43"
     assert dl[1].error == "file_not_found"
 
 
-def test_ls_and_grep(sandbox):
+def test_ls_and_grep(sandbox, has_python3):
+    if not has_python3:
+        pytest.skip("BaseSandbox ls/grep require in-container python3")
     ls = sandbox.ls("/tmp")
     names = [e.get("path") or e.get("name") for e in ls.entries or []]
     assert any("hello.txt" in (n or "") for n in names)
@@ -136,8 +154,8 @@ def test_shell_meta_path_literal(sandbox):
     tricky = "/tmp/evil $(touch /tmp/PWNED) `id` .txt"
     up = sandbox.upload_files([(tricky, b"safe")])
     assert up[0].error is None
-    hit = sandbox.execute("ls /tmp/PWNED 2>/dev/null; echo rc=$?")
-    assert "rc=2" in hit.output  # PWNED marker must NOT exist
+    hit = sandbox.execute("ls /tmp/PWNED >/dev/null 2>&1; echo rc=$?")
+    assert "rc=0" not in hit.output  # PWNED marker must NOT exist (GNU ls: 2, busybox ls: 1)
     dl = sandbox.download_files([tricky])
     assert dl[0].content == b"safe"
 

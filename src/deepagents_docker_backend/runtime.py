@@ -246,7 +246,12 @@ class DockerRuntime:
         raw, deadline_hit, exit_code = self._stream(full, socket_deadline)
         text, truncated = _decode_bounded(raw, cfg.max_output_bytes)
 
-        timed_out = deadline_hit or exit_code == 124
+        # Timeout attribution: GNU timeout(1) reports 124; busybox timeout
+        # propagates the child's signal status (143 = TERM at deadline,
+        # 137 = KILL after grace). With the wrapper active, an externally
+        # unsolicited 143 inside a fresh exec is the timeout's TERM.
+        wrapped = effective > 0 and (self._probe or {}).get("timeout", True)
+        timed_out = deadline_hit or exit_code == 124 or (wrapped and exit_code == 143)
         oom = (exit_code == 137 and not deadline_hit and not timed_out)
         return ExecResult(exit_code=exit_code, output=text,
                           timed_out=timed_out, oom_killed=oom, truncated=truncated)

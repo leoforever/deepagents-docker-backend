@@ -8,6 +8,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # GNU world (bash + coreutils timeout) and busybox world (no bash,
+        # no -k, timeout returns 143) — both must stay green.
+        image: ["python:3.11-slim", "alpine:latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,7 +25,7 @@ jobs:
       - name: Live tests (runner has docker daemon)
         run: python -m pytest tests/ -q
         env:
-          DDS_TEST_IMAGE: alpine:latest
+          DDS_TEST_IMAGE: ${{ matrix.image }}
 
   publish:
     needs: test
