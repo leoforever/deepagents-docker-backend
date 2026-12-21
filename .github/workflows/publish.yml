@@ -39,4 +39,6 @@ jobs:
           python -m build
       - name: Publish
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip_existing: true    # idempotent re-runs; 0.1.0 was first shipped via API token
         # NOTE: no api_token here — trusted publishing, by design.
