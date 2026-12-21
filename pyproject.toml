@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "deepagents-docker-backend-backend"
+name = "deepagents-docker-backend"
 version = "0.1.0"
 description = "Production-grade Docker execution backend for Deep Agents — exec-stream channel, dual-layer timeouts, OOM/truncation semantics, remote docker hosts, audit ledger."
 readme = "README.md"
